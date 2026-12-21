@@ -224,6 +224,15 @@ pub struct GpuLights {
     rect_lights: [GpuRectLight; MAX_RECT_LIGHTS],
 }
 
+/// The order `prepare_lights` sorts directional lights in. Only the first
+/// [`MAX_DIRECTIONAL_LIGHTS`] lights that match a view's layers reach its shaders.
+pub(crate) fn directional_light_order(
+    entity: Entity,
+    light: &ExtractedDirectionalLight,
+) -> (bool, bool, Entity) {
+    (light.volumetric, light.shadow_maps_enabled, entity)
+}
+
 // NOTE: When running bevy on Adreno GPU chipsets in WebGL, any value above 1 will result in a crash
 // when loading "pbr_functions.wesl" in the function apply_fog.
 #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
@@ -1274,8 +1283,7 @@ pub fn prepare_lights(
     // - then by entity as a stable key to ensure that a consistent set of
     //   lights are chosen if the light count limit is exceeded.
     directional_light_entities.sort_by_cached_key(|entity| {
-        let light = directional_lights.get(*entity).unwrap().2;
-        (light.volumetric, light.shadow_maps_enabled, *entity)
+        directional_light_order(*entity, directional_lights.get(*entity).unwrap().2)
     });
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {

@@ -1,9 +1,9 @@
 use crate::{
-    ExtractedAtmosphere, ExtractedDirectionalLight, GpuLights, GpuScatteringMedium, LightMeta,
-    LinearSampler, ScatteringMediumSampler,
+    directional_light_order, ExtractedAtmosphere, ExtractedDirectionalLight, GpuLights,
+    GpuScatteringMedium, LightMeta, LinearSampler, ScatteringMediumSampler, MAX_DIRECTIONAL_LIGHTS,
 };
 use bevy_asset::{load_embedded_asset, AssetId, Handle};
-use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
+use bevy_camera::{visibility::RenderLayers, Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::FullscreenShader;
 use bevy_ecs::{
     component::Component,
@@ -16,7 +16,7 @@ use bevy_ecs::{
 };
 use bevy_image::ToExtents;
 use bevy_light::atmosphere::ScatteringMedium;
-use bevy_math::{Affine3A, Mat4, Vec3, Vec3A};
+use bevy_math::{Affine3A, Mat4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec3A};
 use bevy_render::{
     camera::TemporalJitter,
     extract_component::ComponentUniforms,
@@ -28,6 +28,7 @@ use bevy_render::{
 };
 use bevy_shader::Shader;
 use bevy_utils::default;
+use smallvec::SmallVec;
 
 use super::GpuAtmosphereSettings;
 
@@ -460,7 +461,7 @@ pub(super) fn prepare_atmosphere_textures(
 struct ScatteringMediumMissingError(AssetId<ScatteringMedium>);
 
 /// The shader-uniform representation of an Atmosphere.
-#[derive(Clone, Component, ShaderType)]
+#[derive(Clone, Component, PartialEq, ShaderType)]
 pub struct GpuAtmosphere {
     //TODO: rename to Planet later?
     pub ground_albedo: Vec3,
@@ -832,24 +833,67 @@ pub(crate) fn prepare_atmosphere_buffers(
     }
 }
 
-/// Everything that goes into the sky-view or aerial-view LUT. If this is equal to the key
-/// the LUT texture was last computed with, the LUT does not need to be recomputed.
-///
-/// The ids of the textures and texture views are part of the key because the LUT bind
-/// groups can change under us, e.g. a new medium or a resized transmittance LUT.
+/// The directional light data the LUT shaders read.
 #[derive(Clone, PartialEq)]
-pub struct AtmosphereLutKey {
-    pub(super) textures: [TextureId; 2],
-    pub(super) medium_views: [TextureViewId; 2],
-    /// All other inputs as raw bits, so that equality is exact (and NaN-safe).
-    pub(super) bits: Vec<u32>,
+struct DirectionalLightKey {
+    dir_to_light: Vec3,
+    color: Vec3,
 }
 
-/// The [`AtmosphereLutKey`]s of a view for this frame.
+/// Inputs shared by the sky-view and aerial-view LUTs.
+#[derive(Clone, PartialEq)]
+struct AtmosphereLutInputs {
+    // The LUTs read these textures, so a different texture means different input.
+    textures: [TextureId; 2],
+    medium_views: [TextureViewId; 2],
+    atmosphere: GpuAtmosphere,
+    camera_position: Vec3,
+    // Settings that change the contents of the transmittance and multiscattering LUTs.
+    static_lut_samples: [u32; 3],
+    lights: SmallVec<[DirectionalLightKey; 1]>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct SkyViewLutKey {
+    inputs: AtmosphereLutInputs,
+    size: UVec2,
+    samples: u32,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct AerialViewLutKey {
+    inputs: AtmosphereLutInputs,
+    size: UVec3,
+    samples: u32,
+    max_distance: f32,
+    world_from_view: Mat4,
+    clip_from_view: Mat4,
+    // `TemporalJitter` is applied to the projection in the view uniform.
+    jitter: Vec2,
+    main_pass_viewport: UVec4,
+}
+
 #[derive(Component)]
-pub struct AtmosphereLutKeys {
-    pub sky_view: AtmosphereLutKey,
-    pub aerial_view: AtmosphereLutKey,
+pub(crate) struct AtmosphereLutKeys {
+    pub(crate) sky_view: SkyViewLutKey,
+    pub(crate) aerial_view: AerialViewLutKey,
+}
+
+/// Picks the lights `prepare_lights` puts in the `GpuLights` of a view.
+fn view_directional_lights(
+    lights: &[(Entity, &ExtractedDirectionalLight, &RenderLayers)],
+    view_layers: &RenderLayers,
+) -> SmallVec<[DirectionalLightKey; 1]> {
+    lights
+        .iter()
+        .filter(|(_, _, layers)| layers.intersects(view_layers))
+        .take(MAX_DIRECTIONAL_LIGHTS)
+        .map(|(_, light, _)| DirectionalLightKey {
+            dir_to_light: light.transform.back().into(),
+            color: Vec3::new(light.color.red, light.color.green, light.color.blue)
+                * light.illuminance,
+        })
+        .collect()
 }
 
 pub(super) fn prepare_atmosphere_lut_keys(
@@ -862,71 +906,33 @@ pub(super) fn prepare_atmosphere_lut_keys(
         &AtmosphereTextures,
         Option<&TemporalJitter>,
         Option<&MainPassResolutionOverride>,
+        Option<&RenderLayers>,
     )>,
-    lights: Query<(Entity, &ExtractedDirectionalLight)>,
+    lights: Query<(Entity, &ExtractedDirectionalLight, &RenderLayers)>,
     media: Res<RenderAssets<GpuScatteringMedium>>,
     mut commands: Commands,
 ) {
-    // The lights are read by both LUTs. Sort them so that the key doesn't
-    // depend on query order.
     let mut lights: Vec<_> = lights.iter().collect();
-    lights.sort_unstable_by_key(|(entity, _)| *entity);
-    let mut light_bits = Vec::with_capacity(lights.len() * 6);
-    for (_, light) in lights {
-        light_bits.extend(
-            light
-                .transform
-                .back()
-                .to_array()
-                .into_iter()
-                .chain(
-                    [light.color.red, light.color.green, light.color.blue]
-                        .map(|c| c * light.illuminance),
-                )
-                .map(f32::to_bits),
-        );
-    }
+    lights.sort_by_cached_key(|(entity, light, _)| directional_light_order(*entity, light));
 
-    for (entity, view, atmosphere, gpu_atmosphere, settings, textures, jitter, resolution) in &views
+    for (
+        entity,
+        view,
+        atmosphere,
+        gpu_atmosphere,
+        settings,
+        textures,
+        jitter,
+        resolution_override,
+        layers,
+    ) in &views
     {
         let Some(medium) = media.get(atmosphere.medium) else {
+            commands.entity(entity).remove::<AtmosphereLutKeys>();
             continue;
         };
 
-        let mut bits = Vec::with_capacity(64 + light_bits.len());
-        bits.extend(gpu_atmosphere.ground_albedo.to_array().map(f32::to_bits));
-        bits.push(gpu_atmosphere.inner_radius.to_bits());
-        bits.push(gpu_atmosphere.outer_radius.to_bits());
-        bits.extend(
-            gpu_atmosphere
-                .world_to_atmosphere
-                .to_cols_array()
-                .map(f32::to_bits),
-        );
-        bits.extend(
-            view.world_from_view
-                .translation()
-                .to_array()
-                .map(f32::to_bits),
-        );
-        bits.extend([
-            settings.sky_view_lut_size.x,
-            settings.sky_view_lut_size.y,
-            settings.sky_view_lut_samples,
-            settings.sky_max_samples,
-            settings.aerial_view_lut_size.x,
-            settings.aerial_view_lut_size.y,
-            settings.aerial_view_lut_size.z,
-            settings.aerial_view_lut_samples,
-            settings.aerial_view_lut_max_distance.to_bits(),
-            settings.rendering_method,
-            settings.transmittance_lut_samples,
-            settings.multiscattering_lut_dirs,
-            settings.multiscattering_lut_samples,
-        ]);
-        bits.extend_from_slice(&light_bits);
-
-        let sky_view = AtmosphereLutKey {
+        let inputs = AtmosphereLutInputs {
             textures: [
                 textures.transmittance_lut.texture.id(),
                 textures.multiscattering_lut.texture.id(),
@@ -935,35 +941,98 @@ pub(super) fn prepare_atmosphere_lut_keys(
                 medium.density_lut_view.id(),
                 medium.scattering_lut_view.id(),
             ],
-            bits,
+            atmosphere: gpu_atmosphere.clone(),
+            camera_position: view.world_from_view.translation(),
+            static_lut_samples: [
+                settings.transmittance_lut_samples,
+                settings.multiscattering_lut_dirs,
+                settings.multiscattering_lut_samples,
+            ],
+            lights: view_directional_lights(&lights, layers.unwrap_or_default()),
         };
 
-        // The aerial-view LUT is in view space, so it also depends on the view and
-        // projection matrices. `TemporalJitter` is applied to the projection
-        // in the view uniform, so it has to be part of the key as well.
-        let mut aerial_view = sky_view.clone();
-        aerial_view.bits.extend(
-            view.world_from_view
-                .to_matrix()
-                .to_cols_array()
-                .map(f32::to_bits),
-        );
-        aerial_view
-            .bits
-            .extend(view.clip_from_view.to_cols_array().map(f32::to_bits));
-        aerial_view.bits.extend(
-            jitter
-                .map(|jitter| jitter.offset.to_array())
-                .unwrap_or_default()
-                .map(f32::to_bits),
-        );
-        aerial_view
-            .bits
-            .extend(view.main_pass_viewport(resolution).to_array());
-
         commands.entity(entity).insert(AtmosphereLutKeys {
-            sky_view,
-            aerial_view,
+            sky_view: SkyViewLutKey {
+                inputs: inputs.clone(),
+                size: settings.sky_view_lut_size,
+                samples: settings.sky_view_lut_samples,
+            },
+            aerial_view: AerialViewLutKey {
+                inputs,
+                size: settings.aerial_view_lut_size,
+                samples: settings.aerial_view_lut_samples,
+                max_distance: settings.aerial_view_lut_max_distance,
+                world_from_view: view.world_from_view.to_matrix(),
+                clip_from_view: view.clip_from_view,
+                jitter: jitter.map(|jitter| jitter.offset).unwrap_or_default(),
+                main_pass_viewport: view.main_pass_viewport(resolution_override),
+            },
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_color::LinearRgba;
+    use bevy_light::CascadeShadowConfig;
+    use bevy_transform::components::GlobalTransform;
+
+    fn light(color: LinearRgba, illuminance: f32) -> ExtractedDirectionalLight {
+        ExtractedDirectionalLight {
+            color,
+            illuminance,
+            transform: GlobalTransform::default(),
+            shadow_maps_enabled: false,
+            contact_shadows_enabled: false,
+            volumetric: false,
+            affects_lightmapped_mesh_diffuse: false,
+            shadow_depth_bias: 0.0,
+            shadow_normal_bias: 0.0,
+            cascade_shadow_config: CascadeShadowConfig::default(),
+            cascades: Default::default(),
+            frusta: Default::default(),
+            soft_shadow_size: None,
+            occlusion_culling: false,
+            sun_disk_angular_size: 0.0,
+            sun_disk_intensity: 0.0,
+        }
+    }
+
+    #[test]
+    fn view_lights_follow_render_layers_and_limit() {
+        let sun = light(LinearRgba::WHITE, 1.0);
+        let layer_1 = RenderLayers::layer(1);
+        let layer_0 = RenderLayers::layer(0);
+        let lights = [(Entity::from_raw_u32(1).unwrap(), &sun, &layer_1)];
+
+        // A light on another layer is not seen, and moving it to the view's layer changes the key.
+        let before = view_directional_lights(&lights, &layer_0);
+        assert!(before.is_empty());
+        let on_view_layer = [(lights[0].0, &sun, &layer_0)];
+        let after = view_directional_lights(&on_view_layer, &layer_0);
+        assert!(before != after);
+
+        // Only the first `MAX_DIRECTIONAL_LIGHTS` lights are kept.
+        let many: Vec<_> = (0..MAX_DIRECTIONAL_LIGHTS as u32 + 3)
+            .map(|i| (Entity::from_raw_u32(i + 1).unwrap(), &sun, &layer_0))
+            .collect();
+        assert_eq!(
+            view_directional_lights(&many, &layer_0).len(),
+            MAX_DIRECTIONAL_LIGHTS
+        );
+    }
+
+    #[test]
+    fn view_lights_follow_color_and_illuminance() {
+        let layers = RenderLayers::layer(0);
+        let key = |color, illuminance| {
+            let l = light(color, illuminance);
+            view_directional_lights(&[(Entity::from_raw_u32(1).unwrap(), &l, &layers)], &layers)
+        };
+        let base = key(LinearRgba::WHITE, 1.0);
+        assert!(base == key(LinearRgba::WHITE, 1.0));
+        assert!(base != key(LinearRgba::WHITE, 2.0));
+        assert!(base != key(LinearRgba::RED, 1.0));
     }
 }

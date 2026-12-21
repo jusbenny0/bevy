@@ -18,44 +18,59 @@ use crate::{resources::GpuAtmosphere, ViewLightsUniformOffset};
 
 use super::{
     resources::{
-        AtmosphereBindGroups, AtmosphereLutKey, AtmosphereLutKeys, AtmosphereLutPipelines,
-        AtmosphereTextures, AtmosphereTransformsOffset, RenderSkyPipelineId,
+        AerialViewLutKey, AtmosphereBindGroups, AtmosphereLutKeys, AtmosphereLutPipelines,
+        AtmosphereTextures, AtmosphereTransformsOffset, RenderSkyPipelineId, SkyViewLutKey,
     },
     GpuAtmosphereSettings,
 };
 
-/// What the sky-view and aerial-view LUT textures were last computed with, and the
-/// frame they were last seen in.
+/// Computed LUT keys are kept until their texture has not been seen for this many frames.
+const COMPUTED_LUT_MAX_AGE: u32 = 8;
+/// Entries are only looked at for removal once there are more than this many.
+const COMPUTED_LUT_CLEANUP_THRESHOLD: usize = 16;
+
+/// What each LUT texture was last computed with, and the frame it was last used.
 ///
-/// Keyed by texture rather than by view: the textures come from the `TextureCache`,
-/// so a view can be handed a texture that another view has written to since.
+/// This is keyed by texture rather than view, since the `TextureCache` can give a
+/// view a texture that another view has written to in the meantime.
 #[derive(Default)]
-pub struct ComputedLuts {
-    sky_view: HashMap<TextureId, (AtmosphereLutKey, u32)>,
-    aerial_view: HashMap<TextureId, (AtmosphereLutKey, u32)>,
+pub(crate) struct ComputedLuts {
+    sky_view: ComputedKeys<SkyViewLutKey>,
+    aerial_view: ComputedKeys<AerialViewLutKey>,
 }
 
-/// Returns `true` if the LUT in `texture` has to be recomputed with `key`,
-/// and remembers `key` for it.
-fn needs_recompute(
-    computed: &mut HashMap<TextureId, (AtmosphereLutKey, u32)>,
-    texture: TextureId,
-    key: &AtmosphereLutKey,
-    frame: u32,
-) -> bool {
-    match computed.get_mut(&texture) {
-        Some((computed_key, last_seen)) => {
-            *last_seen = frame;
-            if computed_key == key {
-                false
-            } else {
-                *computed_key = key.clone();
+struct ComputedKeys<K>(HashMap<TextureId, (K, u32)>);
+
+impl<K> Default for ComputedKeys<K> {
+    fn default() -> Self {
+        Self(HashMap::default())
+    }
+}
+
+impl<K: PartialEq + Clone> ComputedKeys<K> {
+    /// Returns whether `texture` has to be recomputed for `key`, and records `key` for it.
+    fn needs_recompute(&mut self, texture: TextureId, key: &K, frame: u32) -> bool {
+        match self.0.get_mut(&texture) {
+            Some((computed, last_used)) => {
+                *last_used = frame;
+                if computed == key {
+                    false
+                } else {
+                    computed.clone_from(key);
+                    true
+                }
+            }
+            None => {
+                self.0.insert(texture, (key.clone(), frame));
                 true
             }
         }
-        None => {
-            computed.insert(texture, (key.clone(), frame));
-            true
+    }
+
+    fn remove_stale(&mut self, frame: u32) {
+        if self.0.len() > COMPUTED_LUT_CLEANUP_THRESHOLD {
+            self.0
+                .retain(|_, (_, last_used)| frame.wrapping_sub(*last_used) < COMPUTED_LUT_MAX_AGE);
         }
     }
 }
@@ -105,29 +120,22 @@ pub fn atmosphere_luts(
         return;
     };
 
-    // Forget textures that the `TextureCache` has dropped. It keeps unused textures
-    // for 3 frames, so the entries are kept for a bit longer than that.
+    // The keys are recorded here, after the pipelines are known to be ready,
+    // and the dispatches below are what make them true.
     let frame = frame_count.0;
     let computed = &mut *computed;
-    for map in [&mut computed.sky_view, &mut computed.aerial_view] {
-        if map.len() > 16 {
-            map.retain(|_, (_, last_seen)| frame.wrapping_sub(*last_seen) < 8);
-        }
-    }
-
-    // The keys are only stored here, after we know the LUTs will be dispatched.
-    let recompute_sky_view = needs_recompute(
-        &mut computed.sky_view,
+    computed.sky_view.remove_stale(frame);
+    computed.aerial_view.remove_stale(frame);
+    let recompute_sky_view = computed.sky_view.needs_recompute(
         textures.sky_view_lut.texture.id(),
         &keys.sky_view,
         frame,
     );
-    let recompute_aerial_view = needs_recompute(
-        &mut computed.aerial_view,
+    let recompute_aerial_view = computed.aerial_view.needs_recompute(
         textures.aerial_view_lut.texture.id(),
         &keys.aerial_view,
         frame,
-    ) || recompute_sky_view;
+    );
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -299,41 +307,19 @@ pub fn render_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_render::render_resource::TextureViewId;
-
-    fn key(bits: u32) -> AtmosphereLutKey {
-        // The ids are the same for every key, only `bits` differs.
-        static IDS: std::sync::OnceLock<([TextureId; 2], [TextureViewId; 2])> =
-            std::sync::OnceLock::new();
-        let (textures, medium_views) = *IDS.get_or_init(|| {
-            (
-                [TextureId::new(), TextureId::new()],
-                [TextureViewId::new(), TextureViewId::new()],
-            )
-        });
-        AtmosphereLutKey {
-            textures,
-            medium_views,
-            bits: vec![bits],
-        }
-    }
 
     #[test]
-    fn skips_unchanged_and_tracks_shared_textures() {
-        let mut computed = HashMap::new();
+    fn recompute_when_key_or_texture_contents_change() {
+        let mut computed = ComputedKeys::<u32>::default();
         let texture = TextureId::new();
 
-        // First use, then unchanged, then changed.
-        assert!(needs_recompute(&mut computed, texture, &key(1), 0));
-        assert!(!needs_recompute(&mut computed, texture, &key(1), 1));
-        assert!(needs_recompute(&mut computed, texture, &key(2), 2));
+        assert!(computed.needs_recompute(texture, &1, 0));
+        assert!(!computed.needs_recompute(texture, &1, 1));
+        assert!(computed.needs_recompute(texture, &2, 2));
 
-        // Another view writes to the same texture in between: the first view's
-        // old key must not be taken for what is in the texture now.
-        let (a, b) = (key(3), key(4));
-        assert!(needs_recompute(&mut computed, texture, &a, 3));
-        assert!(needs_recompute(&mut computed, texture, &b, 4));
-        assert!(needs_recompute(&mut computed, texture, &a, 5));
-        assert!(!needs_recompute(&mut computed, texture, &a, 6));
+        // Another view wrote to the texture, so the first view's old key is stale.
+        assert!(computed.needs_recompute(texture, &3, 3));
+        assert!(computed.needs_recompute(texture, &2, 4));
+        assert!(!computed.needs_recompute(texture, &2, 5));
     }
 }
