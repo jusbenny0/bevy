@@ -1,9 +1,9 @@
 use crate::{
-    ExtractedAtmosphere, GpuLights, GpuScatteringMedium, LightMeta, LinearSampler,
-    ScatteringMediumSampler,
+    ExtractedAtmosphere, ExtractedDirectionalLight, GpuLights, GpuScatteringMedium, LightMeta,
+    LinearSampler, ScatteringMediumSampler,
 };
 use bevy_asset::{load_embedded_asset, AssetId, Handle};
-use bevy_camera::{Camera, Camera3d};
+use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::FullscreenShader;
 use bevy_ecs::{
     component::Component,
@@ -18,6 +18,7 @@ use bevy_image::ToExtents;
 use bevy_light::atmosphere::ScatteringMedium;
 use bevy_math::{Affine3A, Mat4, Vec3, Vec3A};
 use bevy_render::{
+    camera::TemporalJitter,
     extract_component::ComponentUniforms,
     render_asset::RenderAssets,
     render_resource::{binding_types::*, *},
@@ -828,5 +829,141 @@ pub(crate) fn prepare_atmosphere_buffers(
             buffer.write_buffer(&device, &queue);
             commands.entity(entity).insert(AtmosphereBuffer { buffer });
         }
+    }
+}
+
+/// Everything that goes into the sky-view or aerial-view LUT. If this is equal to the key
+/// the LUT texture was last computed with, the LUT does not need to be recomputed.
+///
+/// The ids of the textures and texture views are part of the key because the LUT bind
+/// groups can change under us, e.g. a new medium or a resized transmittance LUT.
+#[derive(Clone, PartialEq)]
+pub struct AtmosphereLutKey {
+    pub(super) textures: [TextureId; 2],
+    pub(super) medium_views: [TextureViewId; 2],
+    /// All other inputs as raw bits, so that equality is exact (and NaN-safe).
+    pub(super) bits: Vec<u32>,
+}
+
+/// The [`AtmosphereLutKey`]s of a view for this frame.
+#[derive(Component)]
+pub struct AtmosphereLutKeys {
+    pub sky_view: AtmosphereLutKey,
+    pub aerial_view: AtmosphereLutKey,
+}
+
+pub(super) fn prepare_atmosphere_lut_keys(
+    views: Query<(
+        Entity,
+        &ExtractedView,
+        &ExtractedAtmosphere,
+        &GpuAtmosphere,
+        &GpuAtmosphereSettings,
+        &AtmosphereTextures,
+        Option<&TemporalJitter>,
+        Option<&MainPassResolutionOverride>,
+    )>,
+    lights: Query<(Entity, &ExtractedDirectionalLight)>,
+    media: Res<RenderAssets<GpuScatteringMedium>>,
+    mut commands: Commands,
+) {
+    // The lights are read by both LUTs. Sort them so that the key doesn't
+    // depend on query order.
+    let mut lights: Vec<_> = lights.iter().collect();
+    lights.sort_unstable_by_key(|(entity, _)| *entity);
+    let mut light_bits = Vec::with_capacity(lights.len() * 6);
+    for (_, light) in lights {
+        light_bits.extend(
+            light
+                .transform
+                .back()
+                .to_array()
+                .into_iter()
+                .chain(
+                    [light.color.red, light.color.green, light.color.blue]
+                        .map(|c| c * light.illuminance),
+                )
+                .map(f32::to_bits),
+        );
+    }
+
+    for (entity, view, atmosphere, gpu_atmosphere, settings, textures, jitter, resolution) in &views
+    {
+        let Some(medium) = media.get(atmosphere.medium) else {
+            continue;
+        };
+
+        let mut bits = Vec::with_capacity(64 + light_bits.len());
+        bits.extend(gpu_atmosphere.ground_albedo.to_array().map(f32::to_bits));
+        bits.push(gpu_atmosphere.inner_radius.to_bits());
+        bits.push(gpu_atmosphere.outer_radius.to_bits());
+        bits.extend(
+            gpu_atmosphere
+                .world_to_atmosphere
+                .to_cols_array()
+                .map(f32::to_bits),
+        );
+        bits.extend(
+            view.world_from_view
+                .translation()
+                .to_array()
+                .map(f32::to_bits),
+        );
+        bits.extend([
+            settings.sky_view_lut_size.x,
+            settings.sky_view_lut_size.y,
+            settings.sky_view_lut_samples,
+            settings.sky_max_samples,
+            settings.aerial_view_lut_size.x,
+            settings.aerial_view_lut_size.y,
+            settings.aerial_view_lut_size.z,
+            settings.aerial_view_lut_samples,
+            settings.aerial_view_lut_max_distance.to_bits(),
+            settings.rendering_method,
+            settings.transmittance_lut_samples,
+            settings.multiscattering_lut_dirs,
+            settings.multiscattering_lut_samples,
+        ]);
+        bits.extend_from_slice(&light_bits);
+
+        let sky_view = AtmosphereLutKey {
+            textures: [
+                textures.transmittance_lut.texture.id(),
+                textures.multiscattering_lut.texture.id(),
+            ],
+            medium_views: [
+                medium.density_lut_view.id(),
+                medium.scattering_lut_view.id(),
+            ],
+            bits,
+        };
+
+        // The aerial-view LUT is in view space, so it also depends on the view and
+        // projection matrices. `TemporalJitter` is applied to the projection
+        // in the view uniform, so it has to be part of the key as well.
+        let mut aerial_view = sky_view.clone();
+        aerial_view.bits.extend(
+            view.world_from_view
+                .to_matrix()
+                .to_cols_array()
+                .map(f32::to_bits),
+        );
+        aerial_view
+            .bits
+            .extend(view.clip_from_view.to_cols_array().map(f32::to_bits));
+        aerial_view.bits.extend(
+            jitter
+                .map(|jitter| jitter.offset.to_array())
+                .unwrap_or_default()
+                .map(f32::to_bits),
+        );
+        aerial_view
+            .bits
+            .extend(view.main_pass_viewport(resolution).to_array());
+
+        commands.entity(entity).insert(AtmosphereLutKeys {
+            sky_view,
+            aerial_view,
+        });
     }
 }

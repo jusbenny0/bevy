@@ -88,9 +88,9 @@ use tracing::warn;
 use crate::resources::prepare_atmosphere_buffers;
 
 use self::resources::{
-    prepare_atmosphere_bind_groups, prepare_atmosphere_textures, AtmosphereBindGroupLayouts,
-    AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTextures, AtmosphereTransformsOffset,
-    RenderSkyPipelineId,
+    prepare_atmosphere_bind_groups, prepare_atmosphere_lut_keys, prepare_atmosphere_textures,
+    AtmosphereBindGroupLayouts, AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTextures,
+    AtmosphereTransformsOffset, RenderSkyPipelineId,
 };
 
 #[doc(hidden)]
@@ -184,6 +184,9 @@ impl Plugin for AtmospherePlugin {
                     prepare_atmosphere_transforms.in_set(RenderSystems::PrepareResources),
                     prepare_atmosphere_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_atmosphere_buffers.in_set(RenderSystems::PrepareResources),
+                    prepare_atmosphere_lut_keys
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_atmosphere_textures),
                 ),
             )
             .add_systems(
