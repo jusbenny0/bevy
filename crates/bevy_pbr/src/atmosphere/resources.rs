@@ -588,6 +588,9 @@ pub(crate) struct AtmosphereBindGroups {
     pub sky_view_lut: BindGroup,
     pub aerial_view_lut: BindGroup,
     pub render_sky: BindGroup,
+    /// What the LUT bind groups were built from, to skip dispatches that would recompute
+    /// the same LUT.
+    pub lut_keys: AtmosphereLutKeys,
 }
 
 #[derive(Copy, Clone, Debug, thiserror::Error)]
@@ -614,9 +617,18 @@ pub(super) fn prepare_atmosphere_bind_groups(
             &AtmosphereTextures,
             &ViewDepthStencilTexture,
             &Msaa,
+            (
+                &ExtractedView,
+                &GpuAtmosphere,
+                &GpuAtmosphereSettings,
+                Option<&TemporalJitter>,
+                Option<&MainPassResolutionOverride>,
+                Option<&RenderLayers>,
+            ),
         ),
         (With<Camera3d>, With<ExtractedAtmosphere>),
     >,
+    directional_lights: Query<(Entity, &ExtractedDirectionalLight, &RenderLayers)>,
     render_device: Res<RenderDevice>,
     layouts: Res<AtmosphereBindGroupLayouts>,
     render_sky_layouts: Res<RenderSkyBindGroupLayouts>,
@@ -658,7 +670,17 @@ pub(super) fn prepare_atmosphere_bind_groups(
         .binding()
         .ok_or(AtmosphereBindGroupError::LightUniforms)?;
 
-    for (entity, atmosphere, textures, view_depth_texture, msaa) in &views {
+    let directional_lights = sorted_directional_lights(directional_lights.iter());
+
+    for (
+        entity,
+        atmosphere,
+        textures,
+        view_depth_texture,
+        msaa,
+        (view, gpu_atmosphere, settings, jitter, resolution_override, layers),
+    ) in &views
+    {
         let Some(depth_view) = view_depth_texture
             .attachment
             .depth_stencil_views()
@@ -779,12 +801,24 @@ pub(super) fn prepare_atmosphere_bind_groups(
             )),
         );
 
+        let lut_keys = AtmosphereLutKeys::new(
+            view,
+            gpu_atmosphere,
+            settings,
+            textures,
+            gpu_medium,
+            view_directional_lights(&directional_lights, layers.unwrap_or_default()),
+            jitter,
+            resolution_override,
+        );
+
         commands.entity(entity).insert(AtmosphereBindGroups {
             transmittance_lut,
             multiscattering_lut,
             sky_view_lut,
             aerial_view_lut,
             render_sky,
+            lut_keys,
         });
     }
 
@@ -873,7 +907,6 @@ pub(crate) struct AerialViewLutKey {
     main_pass_viewport: UVec4,
 }
 
-#[derive(Component)]
 pub(crate) struct AtmosphereLutKeys {
     pub(crate) sky_view: SkyViewLutKey,
     pub(crate) aerial_view: AerialViewLutKey,
@@ -896,42 +929,30 @@ fn view_directional_lights(
         .collect()
 }
 
-pub(super) fn prepare_atmosphere_lut_keys(
-    views: Query<(
-        Entity,
-        &ExtractedView,
-        &ExtractedAtmosphere,
-        &GpuAtmosphere,
-        &GpuAtmosphereSettings,
-        &AtmosphereTextures,
-        Option<&TemporalJitter>,
-        Option<&MainPassResolutionOverride>,
-        Option<&RenderLayers>,
-    )>,
-    lights: Query<(Entity, &ExtractedDirectionalLight, &RenderLayers)>,
-    media: Res<RenderAssets<GpuScatteringMedium>>,
-    mut commands: Commands,
-) {
-    let mut lights: Vec<_> = lights.iter().collect();
+/// The directional lights of all views, in the order `prepare_lights` sorts them.
+fn sorted_directional_lights<'a>(
+    lights: impl Iterator<Item = (Entity, &'a ExtractedDirectionalLight, &'a RenderLayers)>,
+) -> Vec<(Entity, &'a ExtractedDirectionalLight, &'a RenderLayers)> {
+    let mut lights: Vec<_> = lights.collect();
     lights.sort_by_cached_key(|(entity, light, _)| directional_light_order(*entity, light));
+    lights
+}
 
-    for (
-        entity,
-        view,
-        atmosphere,
-        gpu_atmosphere,
-        settings,
-        textures,
-        jitter,
-        resolution_override,
-        layers,
-    ) in &views
-    {
-        let Some(medium) = media.get(atmosphere.medium) else {
-            commands.entity(entity).remove::<AtmosphereLutKeys>();
-            continue;
-        };
-
+impl AtmosphereLutKeys {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects inputs from several components"
+    )]
+    fn new(
+        view: &ExtractedView,
+        gpu_atmosphere: &GpuAtmosphere,
+        settings: &GpuAtmosphereSettings,
+        textures: &AtmosphereTextures,
+        medium: &GpuScatteringMedium,
+        lights: SmallVec<[DirectionalLightKey; 1]>,
+        jitter: Option<&TemporalJitter>,
+        resolution_override: Option<&MainPassResolutionOverride>,
+    ) -> Self {
         let inputs = AtmosphereLutInputs {
             textures: [
                 textures.transmittance_lut.texture.id(),
@@ -948,10 +969,10 @@ pub(super) fn prepare_atmosphere_lut_keys(
                 settings.multiscattering_lut_dirs,
                 settings.multiscattering_lut_samples,
             ],
-            lights: view_directional_lights(&lights, layers.unwrap_or_default()),
+            lights,
         };
 
-        commands.entity(entity).insert(AtmosphereLutKeys {
+        Self {
             sky_view: SkyViewLutKey {
                 inputs: inputs.clone(),
                 size: settings.sky_view_lut_size,
@@ -967,7 +988,7 @@ pub(super) fn prepare_atmosphere_lut_keys(
                 jitter: jitter.map(|jitter| jitter.offset).unwrap_or_default(),
                 main_pass_viewport: view.main_pass_viewport(resolution_override),
             },
-        });
+        }
     }
 }
 
@@ -975,28 +996,43 @@ pub(super) fn prepare_atmosphere_lut_keys(
 mod tests {
     use super::*;
     use bevy_color::LinearRgba;
-    use bevy_light::CascadeShadowConfig;
-    use bevy_transform::components::GlobalTransform;
 
     fn light(color: LinearRgba, illuminance: f32) -> ExtractedDirectionalLight {
         ExtractedDirectionalLight {
             color,
             illuminance,
-            transform: GlobalTransform::default(),
-            shadow_maps_enabled: false,
-            contact_shadows_enabled: false,
-            volumetric: false,
-            affects_lightmapped_mesh_diffuse: false,
-            shadow_depth_bias: 0.0,
-            shadow_normal_bias: 0.0,
-            cascade_shadow_config: CascadeShadowConfig::default(),
-            cascades: Default::default(),
-            frusta: Default::default(),
-            soft_shadow_size: None,
-            occlusion_culling: false,
-            sun_disk_angular_size: 0.0,
-            sun_disk_intensity: 0.0,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn lights_are_sorted_like_prepare_lights() {
+        let layers = RenderLayers::layer(0);
+        let plain = light(LinearRgba::WHITE, 1.0);
+        let shadowed = ExtractedDirectionalLight {
+            shadow_maps_enabled: true,
+            ..light(LinearRgba::WHITE, 1.0)
+        };
+        let volumetric = ExtractedDirectionalLight {
+            volumetric: true,
+            ..light(LinearRgba::WHITE, 1.0)
+        };
+        let (a, b, c) = (
+            Entity::from_raw_u32(1).unwrap(),
+            Entity::from_raw_u32(2).unwrap(),
+            Entity::from_raw_u32(3).unwrap(),
+        );
+
+        // Volumetric lights last (`false < true`), then shadowed, then by entity.
+        let sorted = sorted_directional_lights(
+            [
+                (a, &volumetric, &layers),
+                (b, &shadowed, &layers),
+                (c, &plain, &layers),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(sorted.iter().map(|l| l.0).collect::<Vec<_>>(), [c, b, a]);
     }
 
     #[test]

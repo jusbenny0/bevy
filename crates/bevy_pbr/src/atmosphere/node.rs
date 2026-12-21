@@ -18,8 +18,8 @@ use crate::{resources::GpuAtmosphere, ViewLightsUniformOffset};
 
 use super::{
     resources::{
-        AerialViewLutKey, AtmosphereBindGroups, AtmosphereLutKeys, AtmosphereLutPipelines,
-        AtmosphereTextures, AtmosphereTransformsOffset, RenderSkyPipelineId, SkyViewLutKey,
+        AerialViewLutKey, AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTextures,
+        AtmosphereTransformsOffset, RenderSkyPipelineId, SkyViewLutKey,
     },
     GpuAtmosphereSettings,
 };
@@ -85,7 +85,6 @@ pub fn atmosphere_luts(
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
         &AtmosphereTextures,
-        &AtmosphereLutKeys,
     )>,
     pipelines: Res<AtmosphereLutPipelines>,
     pipeline_cache: Res<PipelineCache>,
@@ -102,7 +101,6 @@ pub fn atmosphere_luts(
         view_uniforms_offset,
         lights_uniforms_offset,
         textures,
-        keys,
     ) = view.into_inner();
 
     let (
@@ -128,12 +126,12 @@ pub fn atmosphere_luts(
     computed.aerial_view.remove_stale(frame);
     let recompute_sky_view = computed.sky_view.needs_recompute(
         textures.sky_view_lut.texture.id(),
-        &keys.sky_view,
+        &bind_groups.lut_keys.sky_view,
         frame,
     );
     let recompute_aerial_view = computed.aerial_view.needs_recompute(
         textures.aerial_view_lut.texture.id(),
-        &keys.aerial_view,
+        &bind_groups.lut_keys.aerial_view,
         frame,
     );
 

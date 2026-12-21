@@ -107,7 +107,7 @@ pub struct ExtractedRectLight {
     pub transform: GlobalTransform,
 }
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Default)]
 #[require(DirectionalLightViewEntities)]
 pub struct ExtractedDirectionalLight {
     pub color: LinearRgba,
